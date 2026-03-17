@@ -1,78 +1,126 @@
 const WebSocket = require('ws');
 const crypto = require('crypto');
 
-// 1. Define the port (Render provides process.env.PORT, otherwise we use 10000 locally)
 const PORT = process.env.PORT || 10000;
-
-// 2. Initialize the WebSocket server
 const wss = new WebSocket.Server({ port: PORT }, () => {
-    console.log(`🚀 Signaling server running on ws://localhost:${PORT}`);
+    console.log(`🚀 Signaling server running on port ${PORT}`);
 });
 
-// 3. Keep track of connected clients
-// We use a Map to link a unique client ID to their WebSocket connection
-const clients = new Map();
+// Maps
+const clients = new Map(); // clientId -> ws
+const sessions = new Map(); // sessionId -> { senderId, receiverId }
+const clientSessions = new Map(); // clientId -> sessionId
 
-// Helper to generate a unique random ID for each client
-function generateId() {
-    return crypto.randomUUID(); // Requires Node.js v14.17.0+
+function generateClientId() {
+    return crypto.randomUUID();
 }
 
-// 4. Listen for new client connections
+function generateSessionId() {
+    // Generate a 6-digit numeric code
+    return Math.floor(100000 + Math.random() * 900000).toString();
+}
+
 wss.on('connection', (ws) => {
-    // Generate a unique ID for this new client and add them to our map
-    const clientId = generateId();
+    const clientId = generateClientId();
     clients.set(clientId, ws);
     
-    console.log(`[+] Client connected: ${clientId} | Total clients: ${clients.size}`);
+    console.log(`[+] Client connected: ${clientId}`);
 
-    // 5. Send the client their newly assigned ID
-    // So they know how other peers can address them
-    ws.send(JSON.stringify({
-        type: 'registered',
-        clientId: clientId
-    }));
+    // Register client
+    ws.send(JSON.stringify({ type: 'registered', clientId: clientId }));
 
-    // 6. Listen for incoming messages from this client
     ws.on('message', (messageString) => {
         try {
-            // Parse the message from string to a JavaScript object
             const message = JSON.parse(messageString);
-            console.log(`[->] Received '${message.type}' from ${clientId}`);
+            const type = message.type;
 
-            // 7. Check if the message is meant for a specific peer
-            // e.g., an offer, answer, or ICE candidate
-            if (message.to) {
-                const targetWs = clients.get(message.to);
+            console.log(`[->] Received '${type}' from ${clientId}`);
+
+            switch (type) {
+                case 'create-session':
+                    const sessionId = generateSessionId();
+                    sessions.set(sessionId, { senderId: clientId, receiverId: null });
+                    clientSessions.set(clientId, sessionId);
+                    
+                    ws.send(JSON.stringify({
+                        type: 'session-created',
+                        sessionId: sessionId
+                    }));
+                    console.log(`[*] Session created: ${sessionId} by ${clientId}`);
+                    break;
+
+                case 'join-session':
+                    const sId = message.sessionId;
+                    const session = sessions.get(sId);
+
+                    if (session) {
+                        session.receiverId = clientId;
+                        clientSessions.set(clientId, sId);
+                        
+                        // Notify receiver
+                        ws.send(JSON.stringify({ type: 'session-joined', sessionId: sId, role: 'receiver' }));
+                        
+                        // Notify sender
+                        const senderWs = clients.get(session.senderId);
+                        if (senderWs) {
+                            senderWs.send(JSON.stringify({ type: 'session-joined', sessionId: sId, role: 'sender' }));
+                        }
+                        console.log(`[*] Client ${clientId} joined session ${sId}`);
+                    } else {
+                        ws.send(JSON.stringify({ type: 'error', message: 'Session not found' }));
+                    }
+                    break;
+
+                case 'offer':
+                case 'answer':
+                case 'candidate':
+                case 'message':
+                    // Auto-route based on session if 'to' is missing
+                    let targetId = message.to;
+                    if (!targetId) {
+                        const sid = clientSessions.get(clientId);
+                        const sess = sessions.get(sid);
+                        if (sess) {
+                            targetId = (sess.senderId === clientId) ? sess.receiverId : sess.senderId;
+                        }
+                    }
+
+                    if (targetId) {
+                        const targetWs = clients.get(targetId);
+                        if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+                            message.from = clientId;
+                            targetWs.send(JSON.stringify(message));
+                        }
+                    }
+                    break;
+
+                case 'ping':
+                    ws.send(JSON.stringify({ type: 'pong' }));
+                    break;
                 
-                // If the target client exists and is still connected
-                if (targetWs && targetWs.readyState === WebSocket.OPEN) {
-                    console.log(`[<-] Forwarding '${message.type}' to ${message.to}`);
-                    
-                    // Attach the sender's ID so the recipient knows who sent it
-                    message.from = clientId;
-                    
-                    // Forward the message to the target client
-                    targetWs.send(JSON.stringify(message));
-                } else {
-                    console.log(`[!] Target client ${message.to} is not connected.`);
-                }
-            } else {
-                console.log(`[!] Message ignored (No "to" field):`, message);
+                case 'pong':
+                    break;
             }
         } catch (error) {
-            console.error(`[X] Error parsing message:`, error);
+            console.error(`[X] Error:`, error);
         }
     });
 
-    // 8. Handle client disconnection
     ws.on('close', () => {
+        const sid = clientSessions.get(clientId);
+        if (sid) {
+            const sess = sessions.get(sid);
+            if (sess) {
+                const otherPeerId = (sess.senderId === clientId) ? sess.receiverId : sess.senderId;
+                const otherWs = clients.get(otherPeerId);
+                if (otherWs) {
+                    otherWs.send(JSON.stringify({ type: 'peer-disconnected', clientId }));
+                }
+                sessions.delete(sid);
+            }
+            clientSessions.delete(clientId);
+        }
         clients.delete(clientId);
-        console.log(`[-] Client disconnected: ${clientId} | Total clients: ${clients.size}`);
-    });
-
-    // Handle connection errors
-    ws.on('error', (error) => {
-        console.error(`[X] WebSocket error for client ${clientId}:`, error);
+        console.log(`[-] Client disconnected: ${clientId}`);
     });
 });
