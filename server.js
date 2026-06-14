@@ -8,7 +8,7 @@ const wss = new WebSocket.Server({ port: PORT }, () => {
 
 // Maps
 const clients = new Map(); // clientId -> ws
-const sessions = new Map(); // sessionId -> { senderId, receiverId }
+const sessions = new Map(); // sessionId -> { senderId, receiverId, deleteTimeout }
 const clientSessions = new Map(); // clientId -> sessionId
 
 function generateClientId() {
@@ -38,15 +38,33 @@ wss.on('connection', (ws) => {
 
             switch (type) {
                 case 'create-session':
-                    const sessionId = generateSessionId();
-                    sessions.set(sessionId, { senderId: clientId, receiverId: null });
-                    clientSessions.set(clientId, sessionId);
+                    const requestedSessionId = message.sessionId;
+                    let newSessionId;
+                    
+                    if (requestedSessionId) {
+                        newSessionId = requestedSessionId;
+                        const existingSession = sessions.get(newSessionId);
+                        if (existingSession) {
+                            existingSession.senderId = clientId;
+                            if (existingSession.deleteTimeout) {
+                                clearTimeout(existingSession.deleteTimeout);
+                                existingSession.deleteTimeout = null;
+                            }
+                        } else {
+                            sessions.set(newSessionId, { senderId: clientId, receiverId: null, deleteTimeout: null });
+                        }
+                    } else {
+                        newSessionId = generateSessionId();
+                        sessions.set(newSessionId, { senderId: clientId, receiverId: null, deleteTimeout: null });
+                    }
+                    
+                    clientSessions.set(clientId, newSessionId);
                     
                     ws.send(JSON.stringify({
                         type: 'session-created',
-                        sessionId: sessionId
+                        sessionId: newSessionId
                     }));
-                    console.log(`[*] Session created: ${sessionId} by ${clientId}`);
+                    console.log(`[*] Session created/reclaimed: ${newSessionId} by ${clientId}`);
                     break;
 
                 case 'join-session':
@@ -116,7 +134,17 @@ wss.on('connection', (ws) => {
                 if (otherWs) {
                     otherWs.send(JSON.stringify({ type: 'peer-disconnected', clientId }));
                 }
-                sessions.delete(sid);
+                
+                // If receiver disconnected, just remove them.
+                if (sess.receiverId === clientId) {
+                    sess.receiverId = null;
+                } else if (sess.senderId === clientId) {
+                    // Sender disconnected. Give them 30 seconds to reconnect and reclaim the session.
+                    sess.deleteTimeout = setTimeout(() => {
+                        sessions.delete(sid);
+                        console.log(`[*] Session deleted (timeout): ${sid}`);
+                    }, 30000);
+                }
             }
             clientSessions.delete(clientId);
         }
